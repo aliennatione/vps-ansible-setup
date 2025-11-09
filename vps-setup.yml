@@ -1,0 +1,240 @@
+---
+- name: Setup VPS Base Configuration
+  hosts: all
+  become: yes
+  vars:
+    ssh_port: 22
+    fail2ban_maxretry: 3
+    fail2ban_bantime: 3600
+    fail2ban_findtime: 600
+    firewall_enabled: true
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Upgrade all packages
+      apt:
+        upgrade: dist
+        update_cache: yes
+      when: ansible_os_family == "Debian"
+
+    - name: Install essential packages
+      package:
+        name:
+          - curl
+          - wget
+          - git
+          - unzip
+          - zip
+          - htop
+          - vim
+          - nano
+          - tree
+          - build-essential
+          - software-properties-common
+          - apt-transport-https
+          - ca-certificates
+          - gnupg
+          - lsb-release
+        state: present
+
+    - name: Install SSH server
+      package:
+        name: openssh-server
+        state: present
+
+    - name: Configure SSH daemon
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+      loop:
+        - { regexp: '^#?Port ', line: 'Port {{ ssh_port }}' }
+        - { regexp: '^#?PermitRootLogin ', line: 'PermitRootLogin no' }
+        - { regexp: '^#?PasswordAuthentication ', line: 'PasswordAuthentication no' }
+        - { regexp: '^#?PubkeyAuthentication ', line: 'PubkeyAuthentication yes' }
+        - { regexp: '^#?Protocol ', line: 'Protocol 2' }
+        - { regexp: '^#?X11Forwarding ', line: 'X11Forwarding no' }
+        - { regexp: '^#?MaxAuthTries ', line: 'MaxAuthTries 3' }
+        - { regexp: '^#?ClientAliveInterval ', line: 'ClientAliveInterval 300' }
+        - { regexp: '^#?ClientAliveCountMax ', line: 'ClientAliveCountMax 2' }
+      notify: restart ssh
+
+    - name: Create .ssh directory for root
+      file:
+        path: /root/.ssh
+        state: directory
+        mode: '0700'
+        owner: root
+        group: root
+
+    - name: Install fail2ban
+      package:
+        name: fail2ban
+        state: present
+
+    - name: Configure fail2ban
+      copy:
+        dest: /etc/fail2ban/jail.local
+        content: |
+          [DEFAULT]
+          bantime = {{ fail2ban_bantime }}
+          findtime = {{ fail2ban_findtime }}
+          maxretry = {{ fail2ban_maxretry }}
+          backend = systemd
+
+          [sshd]
+          enabled = true
+          port = {{ ssh_port }}
+          filter = sshd
+          logpath = /var/log/auth.log
+          maxretry = {{ fail2ban_maxretry }}
+
+          [sshd-ddos]
+          enabled = true
+          port = {{ ssh_port }}
+          filter = sshd-ddos
+          logpath = /var/log/auth.log
+          maxretry = 5
+      notify: restart fail2ban
+
+    - name: Install and configure UFW firewall
+      package:
+        name: ufw
+        state: present
+      when: firewall_enabled
+
+    - name: Configure UFW default policies
+      ufw:
+        policy: "{{ item.policy }}"
+        direction: "{{ item.direction }}"
+      loop:
+        - { direction: incoming, policy: deny }
+        - { direction: outgoing, policy: allow }
+      when: firewall_enabled
+
+    - name: Allow SSH through UFW
+      ufw:
+        rule: allow
+        port: "{{ ssh_port }}"
+        proto: tcp
+      when: firewall_enabled
+
+    - name: Allow HTTP and HTTPS through UFW
+      ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "80"
+        - "443"
+      when: firewall_enabled
+
+    - name: Enable UFW firewall
+      ufw:
+        state: enabled
+      when: firewall_enabled
+
+    - name: Install Docker dependencies
+      package:
+        name:
+          - docker.io
+          - docker-compose
+        state: present
+
+    - name: Add user to docker group
+      user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: yes
+
+    - name: Start and enable Docker service
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Create common directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /opt/apps
+        - /var/log/apps
+        - /backup
+
+    - name: Setup log rotation for applications
+      copy:
+        dest: /etc/logrotate.d/apps
+        content: |
+          /var/log/apps/*.log {
+              daily
+              missingok
+              rotate 30
+              compress
+              delaycompress
+              notifempty
+              create 644 root root
+          }
+
+    - name: Install monitoring tools
+      package:
+        name:
+          - net-tools
+          - iotop
+          - nethogs
+        state: present
+
+    - name: Configure timezone
+      timezone:
+        name: Europe/Rome
+
+    - name: Install NTP for time synchronization
+      package:
+        name: ntp
+        state: present
+
+    - name: Start and enable NTP service
+      systemd:
+        name: ntp
+        state: started
+        enabled: yes
+
+    - name: Create motd banner
+      copy:
+        dest: /etc/motd
+        content: |
+          ========================================
+          Benvenuto nel tuo VPS configurato!
+          ========================================
+          
+          Servizi installati:
+          - SSH (porta {{ ssh_port }})
+          - Fail2ban
+          - UFW Firewall
+          - Docker
+          - Git, Curl, Wget
+          
+          Per assistenza, controlla i log in:
+          /var/log/auth.log
+          /var/log/fail2ban.log
+          
+          Server configurato il {{ ansible_date_time.date }}
+          ========================================
+
+  handlers:
+    - name: restart ssh
+      systemd:
+        name: ssh
+        state: restarted
+
+    - name: restart fail2ban
+      systemd:
+        name: fail2ban
+        state: restarted
